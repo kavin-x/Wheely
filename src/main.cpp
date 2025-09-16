@@ -1,83 +1,99 @@
+#include "Arduino.h"
 #include <Wire.h>
-#include <Adafruit_LSM6DSOX.h>
-#include "Kalman.h"   
+#include <SimpleFOC.h>
+#include <Math.h>
+#include <SPI.h>
+#include "SimpleFOCDrivers.h"
+#include "drivers/drv8316/drv8316.h"
+#include <encoders/MT6701/MagneticSensorMT6701SSI.h>
 
-Adafruit_LSM6DSOX lsm6ds;
+#define SD_MOSI 18
+#define SD_MISO 6
+#define SD_CLK 14
+#define SD_CS 13
 
-#define SDA_PIN 15
-#define SCL_PIN 16
+#define ENC_MOSI 17
+#define ENC_MISO 10
+#define ENC_CLK 11
+#define ENC_CS 12
 
-// Kalman filter objects for roll and pitch
-Kalman kalmanRoll;
-Kalman kalmanPitch;
+MagneticSensorMT6701SSI sensor1(12);
 
-// Timing
-unsigned long timer;
+BLDCMotor motor = BLDCMotor(4);
+SPIClass hspi = SPIClass(HSPI);
+SPIClass hspi2 = SPIClass(HSPI);
 
-void setup() {
-  Serial.begin(115200);
-  delay(2000);
+DRV8316Driver6PWM driver = DRV8316Driver6PWM(38, 37, 36, 35, 34, 33, 13, false);
 
-  Wire.begin(SDA_PIN, SCL_PIN);
-  Wire.setClock(400000); // 400 kHz I2C (faster than 100k for better throughput)
+float target_angle = 100; // angle set point variable
 
-  if (!lsm6ds.begin_I2C(0x6A, &Wire)) {
-    Serial.println("Failed to find LSM6DSO at 0x6A. Check wiring!");
-    while (1) delay(10);
-  }
-
-  Serial.println("LSM6DSO found!");
-
-  lsm6ds.setAccelRange(LSM6DS_ACCEL_RANGE_2_G);
-  lsm6ds.setGyroRange(LSM6DS_GYRO_RANGE_250_DPS);
-
-  lsm6ds.setAccelDataRate(LSM6DS_RATE_104_HZ);
-  lsm6ds.setGyroDataRate(LSM6DS_RATE_104_HZ);
-
-  // Let sensor stabilize a bit
-  delay(100);
-
-  // Read one sample to init kalman filters with reasonable starting angle
-  sensors_event_t accelEvent, gyroEvent, tempEvent;
-  lsm6ds.getEvent(&accelEvent, &gyroEvent, &tempEvent);
-
-  float accRoll  = atan2(accelEvent.acceleration.y, accelEvent.acceleration.z) * RAD_TO_DEG;
-  float accPitch = atan(-accelEvent.acceleration.x /
-                       sqrt(accelEvent.acceleration.y * accelEvent.acceleration.y +
-                            accelEvent.acceleration.z * accelEvent.acceleration.z)) * RAD_TO_DEG;
-
-  // Initialize Kalman filter angle states
-  kalmanRoll.setAngle(accRoll);
-  kalmanPitch.setAngle(accPitch);
-
-  timer = micros(); // start timer
+// instantiate the commander
+Commander command = Commander(Serial);
+void doTarget(char *cmd)
+{
+  command.scalar(&target_angle, cmd);
 }
 
-void loop() {
-  // Read sensor data
-  sensors_event_t accelEvent, gyroEvent, tempEvent;
-  lsm6ds.getEvent(&accelEvent, &gyroEvent, &tempEvent);
+void setup()
+{
+  Serial.begin(115200);
+  delay(5000);
 
-  // Compute accel-based roll & pitch (degrees)
-  float accRoll  = atan2(accelEvent.acceleration.y, accelEvent.acceleration.z) * RAD_TO_DEG;
-  float accPitch = atan(-accelEvent.acceleration.x /
-                       sqrt(accelEvent.acceleration.y * accelEvent.acceleration.y +
-                            accelEvent.acceleration.z * accelEvent.acceleration.z)) * RAD_TO_DEG;
+  // enable more verbose output for debugging
+  // comment out if not needed
+  SimpleFOCDebug::enable(&Serial);
 
-  // Gyro rates (deg/s) from Adafruit sensor event
-  float gyroXrate = gyroEvent.gyro.x;
-  float gyroYrate = gyroEvent.gyro.y;
-  float gyroZrate = gyroEvent.gyro.z;
+  pinMode(SD_CS, OUTPUT);                      // SD SS.
+  pinMode(ENC_CS, OUTPUT);                     // SD SS.
+  hspi.begin(SD_CLK, SD_MISO, SD_MOSI, SD_CS); // Test hspi or vspi.
 
-  // Calculate delta time
-  unsigned long now = micros();
-  float dt = (now - timer) / 1000000.0f; // seconds
-  timer = now;
+  hspi2.begin(ENC_CLK, ENC_MISO, ENC_MOSI, ENC_CS);
+  sensor1.init(&hspi);
+  motor.linkSensor(&sensor1);
 
-  // Kalman update: provide accel angle, gyro rate (deg/s), and dt (s)
-  // kalman.getAngle(accAngle, gyroRate, dt) returns the filtered angle
-  float kalmanRollAngle  = kalmanRoll.getAngle(accRoll,  gyroXrate, dt);
-  float kalmanPitchAngle = kalmanPitch.getAngle(accPitch, gyroYrate, dt);
+  driver.voltage_power_supply = 12;
+  driver.init(&hspi);
+  driver.setSlew(Slew_200Vus);
+  // driver.setPWMMode(PWM6_CurrentLimit_Mode);
+  driver.setBuckVoltage(VB_5V);
+  // link the motor and the driver
+  motor.linkDriver(&driver);
+  motor.voltage_limit = 2;
 
-   Serial.println(kalmanRollAngle, 2);
+  motor.PID_velocity.P = 0;
+  motor.PID_velocity.I = 0.001;
+  motor.PID_velocity.D = 0;
+
+  motor.controller = MotionControlType::velocity;
+  // initialize motor
+  if (!motor.init())
+  {
+    Serial.println("Motor init failed!");
+    return;
+  }
+  // align sensor and start FOC
+  if (!motor.initFOC())
+  {
+    Serial.println("FOC init failed!");
+    return;
+  }
+
+  // add target command M
+  command.add('M', doTarget, "Motor");
+
+  Serial.println(F("Motor ready."));
+  Serial.println(F("Set the target using serial terminal and command M:"));
+  _delay(1000);
+}
+
+void loop()
+{
+  // main FOC algorithm function
+  motor.loopFOC();
+
+  // Motion control function
+  motor.move(target_angle);
+
+  // user communication
+  command.run();
 }
